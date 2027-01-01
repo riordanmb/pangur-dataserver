@@ -1021,6 +1021,10 @@ class ItemsController extends ApiController {
 					$this->e413("File would exceed quota ($requestedMB > $quota)");
 				}
 				
+				// The library's backend decides where the bytes go, and dedup
+				// only ever matches files already on that backend
+				$info->backend = Zotero_StorageBackends::nameForLibrary($libraryID);
+				
 				Zotero_DB::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
 				Zotero_DB::beginTransaction();
 				
@@ -1039,7 +1043,7 @@ class ItemsController extends ApiController {
 				}
 				// If not found, see if there's a copy with a different name
 				else {
-					$oldStorageFileID = Zotero_Storage::getFileByHash($info->hash, $info->zip);
+					$oldStorageFileID = Zotero_Storage::getFileByHash($info->hash, $info->zip, $info->backend);
 					if ($oldStorageFileID) {
 						// Verify file size
 						$localInfo = Zotero_Storage::getFileInfoByID($oldStorageFileID);
@@ -1120,7 +1124,7 @@ class ItemsController extends ApiController {
 					$params = [
 						"url" => $attachmentProxy
 							? Zotero_Attachments::getTemporaryUploadURL($item)
-							: Zotero_Storage::getUploadBaseURL(),
+							: Zotero_Storage::getUploadBaseURL($info->backend),
 						"params" => []
 					];
 					foreach (Zotero_Storage::generateUploadPOSTParams($item, $info) as $key=>$val) {
@@ -1128,7 +1132,7 @@ class ItemsController extends ApiController {
 					}
 				}
 				else {
-					$params = Zotero_Storage::getUploadPOSTData($item, $info);
+					$params = Zotero_Storage::getUploadAuthorization($item, $info, $contentTypeHeader);
 				}
 				
 				$params['uploadKey'] = $uploadKey;
@@ -1173,6 +1177,11 @@ class ItemsController extends ApiController {
 						error_log("Uploaded file size does not match "
 							. "({$remoteInfo->size} != {$info->size}) "
 							. "for file {$info->hash}/{$info->filename}");
+						// A POST policy pins the length; a presigned PUT does not,
+						// so this is the only check on that path
+						if (Zotero_StorageBackends::get($info->backend)->upload == 'put') {
+							$this->e400("Uploaded file size does not match");
+						}
 					}
 				}
 				

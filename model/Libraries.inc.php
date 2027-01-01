@@ -67,6 +67,10 @@ class Zotero_Libraries {
 	 *   refill completes.
 	 */
 	public static function getFullTextIndexState($libraryID) {
+		if (!Z_CONFIG::$FULLTEXT_INDEXING_TABLE) {
+			// No DynamoDB in this deployment (Pangur): the index is never deindexed
+			return ['deindexed' => false, 'reindexing' => null, 'indexableCount' => null];
+		}
 		$ddb = Z_Core::$AWS->createDynamoDb();
 		$result = $ddb->getItem([
 			'TableName' => Z_CONFIG::$FULLTEXT_INDEXING_TABLE,
@@ -98,6 +102,9 @@ class Zotero_Libraries {
 	 * Returns false if another request claimed the rebuild first
 	 */
 	public static function claimFullTextReindex($libraryID, $staleReindexTime = null) {
+		if (!Z_CONFIG::$FULLTEXT_INDEXING_TABLE) {
+			return false;
+		}
 		$ddb = Z_Core::$AWS->createDynamoDb();
 		$params = [
 			'TableName' => Z_CONFIG::$FULLTEXT_INDEXING_TABLE,
@@ -143,6 +150,9 @@ class Zotero_Libraries {
 	 * so throttle to one write per library/mode per day via memcached.
 	 */
 	public static function recordItemSearch($libraryID, $fullText = false) {
+		if (!Z_CONFIG::$FULLTEXT_INDEXING_TABLE) {
+			return;
+		}
 		$attrs = [];
 		if (Z_Core::$MC->add("lastMetadataSearchStamped_$libraryID", 1, 86400)) {
 			$attrs[] = 'lastMetadataSearch';

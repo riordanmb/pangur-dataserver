@@ -185,6 +185,7 @@ CREATE TABLE `libraries` (
   `version` int(10) unsigned NOT NULL DEFAULT '0',
   `shardID` smallint(5) unsigned NOT NULL,
   `hasData` TINYINT( 1 ) NOT NULL DEFAULT '0',
+  `storageBackend` varchar(32) NOT NULL DEFAULT '',
   PRIMARY KEY (`libraryID`),
   KEY `shardID` (`shardID`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
@@ -263,8 +264,9 @@ CREATE TABLE `storageFiles` (
   `size` int(10) unsigned NOT NULL,
   `zip` tinyint(1) unsigned NOT NULL,
   `lastAdded` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `backend` varchar(32) NOT NULL DEFAULT '',
   PRIMARY KEY (`storageFileID`),
-  UNIQUE KEY `hash` (`hash`,`filename`,`zip`)
+  UNIQUE KEY `hash` (`hash`,`filename`,`zip`,`backend`)
 ) ENGINE=InnoDB  DEFAULT CHARSET=utf8;
 
 
@@ -306,6 +308,7 @@ CREATE TABLE `storageUploadQueue` (
   `contentType` varchar(75) DEFAULT NULL,
   `charset` varchar(25) DEFAULT NULL,
   `time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `backend` varchar(32) NOT NULL DEFAULT '',
   PRIMARY KEY (`uploadKey`),
   KEY `userID` (`userID`),
   KEY `time` (`time`)

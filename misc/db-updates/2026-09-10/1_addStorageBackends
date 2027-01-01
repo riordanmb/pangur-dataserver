@@ -1,0 +1,11 @@
+#!/usr/bin/php -d mysqlnd.net_read_timeout=3600
+<?php
+// Named storage backends chosen per library (Zotero_StorageBackends).
+// '' everywhere is the original MinIO, where every existing file lives, so
+// no backfill is needed. Dedup becomes per backend.
+set_include_path("../../../include");
+require("header.inc.php");
+
+Zotero_Admin_DB::query("ALTER TABLE `libraries` ADD `storageBackend` VARCHAR(32) NOT NULL DEFAULT ''");
+Zotero_Admin_DB::query("ALTER TABLE `storageFiles` ADD `backend` VARCHAR(32) NOT NULL DEFAULT '', DROP INDEX `hash`, ADD UNIQUE KEY `hash` (`hash`,`filename`,`zip`,`backend`)");
+Zotero_Admin_DB::query("ALTER TABLE `storageUploadQueue` ADD `backend` VARCHAR(32) NOT NULL DEFAULT ''");

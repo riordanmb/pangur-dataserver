@@ -10,6 +10,8 @@ class Zotero_StorageFileInfo {
 	public $zip = false;
 	public $itemHash;
 	public $itemFilename;
+	// Named storage backend ('' = minio); see Zotero_StorageBackends
+	public $backend = '';
 	public $lastAdded;
 	// storageUploadQueue columns
 	public $uploadKey;

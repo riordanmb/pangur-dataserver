@@ -107,6 +107,11 @@ class ApiController extends Controller {
 		register_shutdown_function(array($this, 'logTotalRequestTime'));
 		register_shutdown_function(array($this, 'checkForFatalError'));
 		register_shutdown_function(array($this, 'addHeaders'));
+		// Release this request's concurrency slot however the request ends. Several
+		// controllers (Mappings, Keys, Groups, Storage, file uploads) echo and exit
+		// without end(), which left the slot held until its 60-second TTL, so a few
+		// such calls locked the user out with 429s. Idempotent after end().
+		register_shutdown_function(['Z_RequestLimiter', 'finishConcurrentRequest']);
 		$this->method = $_SERVER['REQUEST_METHOD'];
 		$this->uri = Z_CONFIG::$API_BASE_URI . substr($_SERVER["REQUEST_URI"], 1);
 		$this->path = $_SERVER["REQUEST_URI"];
@@ -722,8 +727,8 @@ class ApiController extends Controller {
 			$limits['rate'] = [
 				'logOnly' => false,
 				'bucket' => $this->userID . '_' . $_SERVER['REMOTE_ADDR'],
-				'capacity' => 100,
-				'replenishRate' => 10
+				'capacity' => 1000,
+				'replenishRate' => 100
 			];
 		}
 		// For anonymous request
@@ -740,11 +745,12 @@ class ApiController extends Controller {
 		// Concurrency limit
 		// For authorized request
 		if (!empty($this->userID)) {
-			// 5 concurrent requests
+			// 50 concurrent requests: one trusted caller (Pangur's API) that
+			// uploads batches of photographs, not many browsers
 			$limits['concurrency'] = [
 				'logOnly' => false,
 				'bucket' => $this->userID,
-				'capacity' => 5,
+				'capacity' => 50,
 				// Maximum possible time the request can take
 				'ttl' => 60
 			];

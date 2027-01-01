@@ -72,11 +72,8 @@ class Zotero_FullText {
 		$json = json_encode($json, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 		$json = gzencode($json);
 		
-		$s3Client = Z_Core::$AWS->createS3();
 		$start = microtime(true);
-		$s3Client->putObject([
-			'Bucket' => Z_CONFIG::$S3_BUCKET_FULLTEXT,
-			'Key' => $libraryID . "/" . $key,
+		Zotero_StorageBackends::forLibrary($libraryID)->put('fulltext', $libraryID . "/" . $key, [
 			'Body' => $json,
 			'ContentType' => 'application/gzip',
 			'StorageClass' => strlen($json) < self::$minFileSizeStandardIA ? 'STANDARD' : 'STANDARD_IA'
@@ -147,6 +144,8 @@ class Zotero_FullText {
 				$results->addSuccessful($i, $obj);
 			}
 			catch (Exception $e) {
+				Z_Core::debug($e->getMessage());
+
 				Zotero_DB::rollback();
 				// Clear stale cached version after rollback
 				Zotero_Libraries::refreshUpdatedVersion($libraryID);
@@ -179,12 +178,12 @@ class Zotero_FullText {
 	 * @return {object|null}
 	 */
 	public static function getItemData($libraryID, $key) {
-		$s3Client = Z_Core::$AWS->createS3();
+		$s3Client = Zotero_StorageBackends::forLibrary($libraryID)->client();
 		
 		try {
 			$start = microtime(true);
 			$result = $s3Client->getObject([
-				'Bucket' => Z_CONFIG::$S3_BUCKET_FULLTEXT,
+				'Bucket' => Zotero_StorageBackends::forLibrary($libraryID)->bucket('fulltext'),
 				'Key' => $libraryID . "/" . $key
 			]);
 			StatsD::timing("s3.fulltext.get", (microtime(true) - $start) * 1000);
@@ -374,12 +373,8 @@ class Zotero_FullText {
 		);
 		
 		// Delete from S3
-		$s3Client = Z_Core::$AWS->createS3();
 		$start = microtime(true);
-		$s3Client->deleteObject([
-			'Bucket' => Z_CONFIG::$S3_BUCKET_FULLTEXT,
-			'Key' => $libraryID . '/' . $key
-		]);
+		Zotero_StorageBackends::forLibrary($libraryID)->delete('fulltext', $libraryID . '/' . $key);
 		StatsD::timing("s3.fulltext.delete", (microtime(true) - $start) * 1000);
 		
 		Zotero_DB::commit();
@@ -392,10 +387,9 @@ class Zotero_FullText {
 		self::deleteByLibraryMySQL($libraryID);
 		
 		// Delete from S3
-		$s3Client = Z_Core::$AWS->createS3();
 		$start = microtime(true);
 		// Potentially slow, because internally it lists objects and then deletes by batches of 1000
-		$s3Client->deleteMatchingObjects(Z_CONFIG::$S3_BUCKET_FULLTEXT, $libraryID . '/');
+		Zotero_StorageBackends::forLibrary($libraryID)->deleteByPrefix('fulltext', $libraryID . '/');
 		StatsD::timing("s3.fulltext.bulk_delete", (microtime(true) - $start) * 1000);
 		
 		Zotero_DB::commit();

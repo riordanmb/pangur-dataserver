@@ -28,7 +28,9 @@ use GeoIp2\Database\Reader;
 
 class Zotero_Storage {
 	public static $defaultQuota = 300;
-	public static $uploadQueueLimit = 10;
+	// Pangur's API is the only caller and sends whole batches of photographs;
+	// zotero.org's 10 per five minutes is anti-abuse for the open internet.
+	public static $uploadQueueLimit = 1000;
 	public static $uploadQueueTimeout = 300;
 	private static $s3PresignedRequestTTL = 3600;
 	
@@ -77,49 +79,13 @@ class Zotero_Storage {
 			$contentType .= "; charset=$charset";
 		}
 		
-		$s3Client = Z_Core::$AWS->createS3();
-		try {
-			$key = $info['hash'];
-			$s3Client->headObject([
-				'Bucket' => Z_CONFIG::$S3_BUCKET,
-				'Key' => $info['hash']
-			]);
+		// The file lives on whichever backend it was uploaded to (storageFiles.backend)
+		$backend = Zotero_StorageBackends::forFileInfo($info);
+		$remote = $backend->head('files', $info['hash']);
+		if (!$remote) {
+			return false;
 		}
-		catch (\Aws\S3\Exception\S3Exception $e) {
-			// Supposed to be NoSuchKey according to
-			// http://docs.aws.amazon.com/aws-sdk-php/v3/api/api-s3-2006-03-01.html#headobject,
-			// but returning NotFound
-			if ($e->getAwsErrorCode() == 'NoSuchKey' || $e->getAwsErrorCode() == 'NotFound') {
-				// Try to find a legacy file: hash/filename or hash/c/filename
-				try {
-					$result = $s3Client->listObjects([
-						'Bucket' => Z_CONFIG::$S3_BUCKET,
-						'MaxKeys' => 1,
-						'Prefix' => $info['hash'],
-					]);
-					
-					$contents = $result->get('Contents');
-					if (!$contents || count($contents) < 1) {
-						return false;
-					}
-					
-					$key = $contents[0]['Key'];
-				}
-				catch (\Aws\S3\Exception\S3Exception $e) {
-					throw $e;
-				}
-			}
-			else {
-				throw $e;
-			}
-		}
-		
-		$cmd = $s3Client->getCommand('GetObject', [
-			'Bucket' => Z_CONFIG::$S3_BUCKET,
-			'Key' => $key,
-			'ResponseContentType' => $info['zip'] ? 'application/zip' : $contentType
-		]);
-		return (string) $s3Client->createPresignedRequest($cmd, "+$ttl seconds")->getUri();
+		return $backend->presignedGet('files', $remote['key'], $ttl, $info['zip'] ? 'application/zip' : $contentType);
 	}
 	
 	
@@ -132,53 +98,12 @@ class Zotero_Storage {
 			throw new Exception("'$savePath' is not a directory");
 		}
 		
-		$s3Client = Z_Core::$AWS->createS3();
-		try {
-			return $s3Client->getObject([
-				'Bucket' => Z_CONFIG::$S3_BUCKET,
-				'Key' => $localFileItemInfo['hash'],
-				'SaveAs' => $savePath . "/" . ($filename ? $filename : $localFileItemInfo['filename'])
-			]);
-		}
-		catch (\Aws\S3\Exception\S3Exception $e) {
-			if ($e->getAwsErrorCode() == 'NoSuchKey') {
-				// Try to find a legacy file: hash/filename or hash/c/filename
-				try {
-					$result = $s3Client->listObjects([
-						'Bucket' => Z_CONFIG::$S3_BUCKET,
-						'MaxKeys' => 1,
-						'Prefix' => $localFileItemInfo['hash'],
-					]);
-					
-					$contents = $result->get('Contents');
-					if (!$contents || count($contents) < 1) {
-						return false;
-					}
-					$key = $contents[0]['Key'];
-					
-					try {
-						return $s3Client->getObject([
-							'Bucket' => Z_CONFIG::$S3_BUCKET,
-							'Key' => $key,
-							'SaveAs' => $savePath . "/" . ($filename ? $filename : $localFileItemInfo['filename'])
-						]);
-					}
-					catch (\Aws\S3\Exception\S3Exception $e) {
-						if ($e->getAwsErrorCode() == 'NoSuchKey') {
-							return false;
-						}
-						throw $e;
-					}
-					
-				}
-				catch (\Aws\S3\Exception\S3Exception $e) {
-					throw $e;
-				}
-			}
-			else {
-				throw $e;
-			}
-		}
+		$backend = Zotero_StorageBackends::forFileInfo($localFileItemInfo);
+		return $backend->get(
+			'files',
+			$localFileItemInfo['hash'],
+			$savePath . "/" . ($filename ? $filename : $localFileItemInfo['filename'])
+		);
 	}
 	
 	
@@ -187,11 +112,8 @@ class Zotero_Storage {
 			throw new Exception("File '$file' does not exist");
 		}
 		
-		$s3Client = Z_Core::$AWS->createS3();
-		$s3Client->putObject([
+		Zotero_StorageBackends::get($info->backend)->put('files', $info->hash, [
 			'SourceFile' => $file,
-			'Bucket' => Z_CONFIG::$S3_BUCKET,
-			'Key' => $info->hash,
 			'ACL' => 'private',
 			'StorageClass' => 'INTELLIGENT_TIERING'
 		]);
@@ -203,6 +125,10 @@ class Zotero_Storage {
 	public static function queueUpload($userID, Zotero_StorageFileInfo $info) {
 		$uploadKey = md5(uniqid(rand(), true));
 		
+		// Rows are removed on registration only, so a failed upload's row
+		// would otherwise stay forever
+		Zotero_DB::query("DELETE FROM storageUploadQueue WHERE time < (NOW() - INTERVAL 1 DAY)");
+		
 		$sql = "SELECT COUNT(*) FROM storageUploadQueue WHERE userID=?
 				AND time > (NOW() - INTERVAL " . self::$uploadQueueTimeout . " SECOND)";
 		$num = Zotero_DB::valueQuery($sql, $userID);
@@ -213,8 +139,8 @@ class Zotero_Storage {
 		
 		$sql = "INSERT INTO storageUploadQueue "
 			. "(uploadKey, userID, hash, filename, zip, itemHash, itemFilename, "
-			. "size, mtime, contentType, charset) "
-			. "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+			. "size, mtime, contentType, charset, backend) "
+			. "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 		Zotero_DB::query(
 			$sql,
 			array(
@@ -228,7 +154,10 @@ class Zotero_Storage {
 				$info->size,
 				$info->mtime,
 				$info->contentType,
-				$info->charset
+				$info->charset,
+				// Fixed at authorization: a library moved between step 1
+				// and step 3 still registers the file where it was put
+				Zotero_StorageBackends::normalize($info->backend)
 			)
 		);
 		
@@ -257,8 +186,8 @@ class Zotero_Storage {
 	}
 	
 	
-	public static function getUploadBaseURL() {
-		return "https://" . Z_CONFIG::$S3_BUCKET . ".s3.amazonaws.com/";
+	public static function getUploadBaseURL($backend = '') {
+		return Zotero_StorageBackends::get($backend)->uploadBaseURL();
 	}
 	
 	
@@ -280,6 +209,12 @@ class Zotero_Storage {
 		}
 		
 		$originalInfo = Zotero_Storage::getLocalFileItemInfo($item);
+		if ($originalInfo && Zotero_StorageBackends::normalize($originalInfo['backend'])
+				!= Zotero_StorageBackends::normalize($info->backend)) {
+			throw new Exception(
+				"Original file is on another storage backend", Z_ERROR_INVALID_INPUT
+			);
+		}
 		
 		$basePath = "/tmp/zfsupload/";
 		$path = $basePath . $info->hash . "_" . uniqid() . "/";
@@ -379,54 +314,22 @@ class Zotero_Storage {
 			throw new Exception("File $storageFileID not found");
 		}
 		
-		$s3Client = Z_Core::$AWS->createS3();
-		try {
-			$s3Client->headObject([
-				'Bucket' => Z_CONFIG::$S3_BUCKET,
-				'Key' => $localInfo['hash']
-			]);
+		// Same backend as the existing row: getFileByHash() only ever finds
+		// files on the library's own backend, so this never copies across
+		$backend = Zotero_StorageBackends::forFileInfo($localInfo);
+		$remote = $backend->head('files', $localInfo['hash']);
+		if (!$remote) {
+			return false;
 		}
 		// If file doesn't already exist named with just hash, copy it over
-		catch (\Aws\S3\Exception\S3Exception $e) {
-			if ($e->getAwsErrorCode() == 'NoSuchKey' || $e->getAwsErrorCode() == 'NotFound') {
-				// Try to find a legacy file: hash/filename or hash/c/filename
-				try {
-					$result = $s3Client->listObjects([
-						'Bucket' => Z_CONFIG::$S3_BUCKET,
-						'MaxKeys' => 1,
-						'Prefix' => $localInfo['hash'],
-					]);
-					
-					$contents = $result->get('Contents');
-					if (!$contents || count($contents) < 1) {
-						return false;
-					}
-					
-					$key = $contents[0]['Key'];
-					
-					try {
-						$s3Client->copyObject([
-							'Bucket' => Z_CONFIG::$S3_BUCKET,
-							'CopySource' => Z_CONFIG::$S3_BUCKET . '/'
-								. urlencode($key),
-							'Key' => $localInfo['hash'],
-							'ACL' => 'private'
-						]);
-					}
-					catch (\Aws\S3\Exception\S3Exception $e) {
-						if ($e->getAwsErrorCode() == 'NoSuchKey') {
-							return false;
-						}
-						else {
-							throw $e;
-						}
-					}
-				}
-				catch (\Aws\S3\Exception\S3Exception $e) {
-					throw $e;
-				}
+		if ($remote['key'] != $localInfo['hash']) {
+			try {
+				$backend->copy('files', $remote['key'], $localInfo['hash']);
 			}
-			else {
+			catch (\Aws\S3\Exception\S3Exception $e) {
+				if ($e->getAwsErrorCode() == 'NoSuchKey') {
+					return false;
+				}
 				throw $e;
 			}
 		}
@@ -440,9 +343,11 @@ class Zotero_Storage {
 	}
 	
 	
-	public static function getFileByHash($hash, $zip) {
-		$sql = "SELECT storageFileID FROM storageFiles WHERE hash=? AND zip=? LIMIT 1";
-		return Zotero_DB::valueQuery($sql, array($hash, (int) $zip));
+	public static function getFileByHash($hash, $zip, $backend = '') {
+		$sql = "SELECT storageFileID FROM storageFiles WHERE hash=? AND zip=? AND backend=? LIMIT 1";
+		return Zotero_DB::valueQuery(
+			$sql, array($hash, (int) $zip, Zotero_StorageBackends::normalize($backend))
+		);
 	}
 	
 	public static function getFileInfoByID($storageFileID) {
@@ -451,48 +356,23 @@ class Zotero_Storage {
 	}
 	
 	public static function getLocalFileInfo(Zotero_StorageFileInfo $info) {
-		$sql = "SELECT * FROM storageFiles WHERE hash=? AND filename=? AND zip=?";
-		return Zotero_DB::rowQuery($sql, array($info->hash, $info->filename, (int) $info->zip));
+		// Dedup is per backend: the same bytes uploaded by libraries on two
+		// backends are two files
+		$sql = "SELECT * FROM storageFiles WHERE hash=? AND filename=? AND zip=? AND backend=?";
+		return Zotero_DB::rowQuery($sql, array(
+			$info->hash, $info->filename, (int) $info->zip,
+			Zotero_StorageBackends::normalize($info->backend)
+		));
 	}
 	
 	public static function getRemoteFileInfo(Zotero_StorageFileInfo $info) {
-		$s3Client = Z_Core::$AWS->createS3();
-		try {
-			$result = $s3Client->headObject([
-				'Bucket' => Z_CONFIG::$S3_BUCKET,
-				'Key' => $info->hash
-			]);
-			$size = $result['ContentLength'];
+		$remote = Zotero_StorageBackends::get($info->backend)->head('files', $info->hash);
+		if (!$remote) {
+			return false;
 		}
-		catch (\Aws\S3\Exception\S3Exception $e) {
-			if ($e->getAwsErrorCode() == 'NoSuchKey' || $e->getAwsErrorCode() == 'NotFound') {
-				// Try to find a legacy file: hash/filename or hash/c/filename
-				try {
-					$result = $s3Client->listObjects([
-						'Bucket' => Z_CONFIG::$S3_BUCKET,
-						'MaxKeys' => 1,
-						'Prefix' => $info->hash,
-					]);
-					
-					$contents = $result->get('Contents');
-					if (!$contents || count($contents) < 1) {
-						return false;
-					}
-					
-					$size = $contents[0]['Size'];
-				}
-				catch (\Aws\S3\Exception\S3Exception $e) {
-					throw $e;
-				}
-			}
-			else {
-				throw $e;
-			}
-		}
-		
 		$storageFileInfo = new Zotero_StorageFileInfo;
-		$storageFileInfo->size = $size;
-		
+		$storageFileInfo->size = $remote['size'];
+		$storageFileInfo->backend = Zotero_StorageBackends::normalize($info->backend);
 		return $storageFileInfo;
 	}
 	
@@ -532,8 +412,11 @@ class Zotero_Storage {
 	
 	
 	public static function addFile(Zotero_StorageFileInfo $info) {
-		$sql = "INSERT INTO storageFiles (hash, filename, size, zip) VALUES (?,?,?,?)";
-		return Zotero_DB::query($sql, array($info->hash, $info->filename, $info->size, (int) $info->zip));
+		$sql = "INSERT INTO storageFiles (hash, filename, size, zip, backend) VALUES (?,?,?,?,?)";
+		return Zotero_DB::query($sql, array(
+			$info->hash, $info->filename, $info->size, (int) $info->zip,
+			Zotero_StorageBackends::normalize($info->backend)
+		));
 	}
 	
 	
@@ -571,8 +454,8 @@ class Zotero_Storage {
 		$item->save();
 		
 		// Note: We set the size on the shard so that usage queries are instantaneous
-		$sql = "INSERT INTO storageFileItems (storageFileID, itemID, mtime, size) VALUES (?,?,?,?) AS new
-				ON DUPLICATE KEY UPDATE storageFileID=new.storageFileID, mtime=new.mtime, size=new.size";
+		$sql = "INSERT INTO storageFileItems (storageFileID, itemID, mtime, size) VALUES (?,?,?,?)
+				ON DUPLICATE KEY UPDATE storageFileID=VALUES(storageFileID), mtime=VALUES(mtime), size=VALUES(size)";
 		Zotero_DB::query(
 			$sql,
 			[
@@ -634,13 +517,27 @@ class Zotero_Storage {
 	}
 	
 	
-	public static function getUploadPOSTData($item, Zotero_StorageFileInfo $info) {
-		$params = self::generateUploadPOSTParams($item, $info);
+	/**
+	 * Step 2 of the upload protocol, as the client will receive it.
+	 *
+	 * POST backends: ['url', 'contentType', 'prefix', 'suffix'] — the classic
+	 * multipart body the client wraps around the bytes (Zotero clients and
+	 * Pangur both speak this). PUT backends (R2): ['url', 'method' => 'PUT',
+	 * 'headers'] — raw bytes with exactly those headers.
+	 */
+	public static function getUploadAuthorization($item, Zotero_StorageFileInfo $info, $contentType = null) {
+		self::checkUploadable($item, $info);
+		$backend = Zotero_StorageBackends::get($info->backend);
+		$auth = $backend->uploadAuthorization($info, self::$s3PresignedRequestTTL, $contentType);
+		if ($auth['method'] == 'PUT') {
+			return $auth;
+		}
+		
 		$boundary = "---------------------------" . md5(uniqid());
 		
 		// Prefix
 		$prefix = "";
-		foreach ($params as $key => $val) {
+		foreach ($auth['params'] as $key => $val) {
 			$prefix .= "--$boundary\r\n"
 				. "Content-Disposition: form-data; name=\"$key\"\r\n\r\n"
 				. $val . "\r\n";
@@ -648,7 +545,8 @@ class Zotero_Storage {
 		$prefix .= "--$boundary\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n";
 		
 		// Suffix
-		$suffix = "\r\n--$boundary--";
+		// The close delimiter ends with CRLF: RustFS reads the file part as empty without it
+		$suffix = "\r\n--$boundary--\r\n";
 		
 		$attachmentProxy = false;
 		try {
@@ -672,7 +570,7 @@ class Zotero_Storage {
 		return [
 			'url' => $attachmentProxy
 				? Zotero_Attachments::getTemporaryUploadURL($item)
-				: self::getUploadBaseURL(),
+				: $auth['url'],
 			'contentType' => "multipart/form-data; boundary=$boundary",
 			'prefix' => $prefix,
 			'suffix' => $suffix
@@ -680,7 +578,30 @@ class Zotero_Storage {
 	}
 	
 	
+	public static function getUploadPOSTData($item, Zotero_StorageFileInfo $info) {
+		$auth = self::getUploadAuthorization($item, $info);
+		if (isset($auth['method']) && $auth['method'] == 'PUT') {
+			throw new Exception("Storage backend '{$info->backend}' does not accept form uploads");
+		}
+		return $auth;
+	}
+	
+	
+	/**
+	 * The bare POST-policy fields (the `params=1` and 4.0-client shapes)
+	 */
 	public static function generateUploadPOSTParams($item, Zotero_StorageFileInfo $info, $useItemContentType=false) {
+		self::checkUploadable($item, $info);
+		$backend = Zotero_StorageBackends::get($info->backend);
+		if ($backend->upload != 'post') {
+			throw new Exception("Storage backend '{$backend->name}' does not accept form uploads");
+		}
+		$auth = $backend->uploadAuthorization($info, self::$s3PresignedRequestTTL);
+		return $auth['params'];
+	}
+	
+	
+	private static function checkUploadable($item, Zotero_StorageFileInfo $info) {
 		if (strlen($info->hash) != 32) {
 			throw new Exception("Invalid MD5 hash '{$info->hash}'");
 		}
@@ -698,124 +619,6 @@ class Zotero_Storage {
 		default:
 			throw new Exception("Attachment with link mode $linkMode cannot be uploaded");
 		}
-		
-		$lifetime = 3600;
-		$successStatus = 201;
-		
-		$contentMD5 = '';
-		for ($i = 0; $i < strlen($info->hash); $i += 2) {
-			$contentMD5 .= chr(hexdec(substr($info->hash, $i, 2)));
-		}
-		$contentMD5 = base64_encode($contentMD5);
-		
-		// SDKv3 doesn't support Sig4 signing in PostObject yet
-		// https://github.com/aws/aws-sdk-php/issues/586
-		/*
-		$formInputs = [];
-		$s3Client = Z_Core::$AWS->createS3();
-		$credentials = $s3Client->getCredentials()->wait();
-		$accessKey = $credentials->getAccessKeyId();
-		$securityToken = $credentials->getSecurityToken();
-		error_log("ACCESS KEY IS $accessKey");
-		error_log("ACCESS KEY IS $securityToken");
-		$region = $s3Client->getRegion();
-		$date = gmdate('Ymd\THis\Z');
-		$shortDate = gmdate('Ymd');
-		$policy = [
-			'expiration' => gmdate('c', time() + 3600),
-			'conditions' => [
-				'acl' => 'private',
-				'bucket' => Z_CONFIG::$S3_BUCKET,
-				'success_action_status' => $successStatus,
-				'key' => $info->hash,
-				'Content-MD5' => $contentMD5,
-				'x-amz-algorithm' => 'AWS4-HMAC-SHA256',
-				'x-amz-date' => $date,
-				'x-amz-credential' => "$accessKey/$shortDate/$region/s3/aws4_request",
-				'x-amz-security-token' => $securityToken
-			]
-			
-		];
-        $postObject = new Aws\S3\PostObject(
-			$s3Client,
-			Z_CONFIG::$S3_BUCKET,
-			$formInputs,
-			$policy
-		);
-		return $postObject->getFormInputs();
-		*/
-		
-		$s3Client = Z_Core::$AWS->createS3();
-		$credentials = $s3Client->getCredentials()->wait();
-		$accessKey = $credentials->getAccessKeyId();
-		$secretKey = $credentials->getSecretKey();
-		$securityToken = $credentials->getSecurityToken();
-		$region = $s3Client->getRegion();
-		$algorithm = "AWS4-HMAC-SHA256";
-		$service = "s3";
-		$date = gmdate('Ymd\THis\Z');
-		$shortDate = gmdate('Ymd');
-		$requestType = "aws4_request";
-		$successStatus = '201';
-		
-		$scope = [
-			$accessKey,
-			$shortDate,
-			$region,
-			$service,
-			$requestType
-		];
-		$credentials = implode('/', $scope);
-		
-		$policy = [
-			'expiration' => gmdate(
-				'Y-m-d\TG:i:s\Z', strtotime('+' . self::$s3PresignedRequestTTL . ' seconds')
-			),
-			'conditions' => [
-				['bucket' => Z_CONFIG::$S3_BUCKET],
-				['key' => $info->hash],
-				['acl' => 'private'],
-				['Content-MD5' => $contentMD5],
-				['content-length-range', $info->size, $info->size],
-				['success_action_status' => $successStatus],
-				['x-amz-credential' => $credentials],
-				['x-amz-algorithm' => $algorithm],
-				['x-amz-date' => $date]
-			]
-        ];
-		
-		if ($securityToken) {
-			$policy['conditions'][] = ['x-amz-security-token' => $securityToken];
-		}
-		
-        $base64Policy = base64_encode(json_encode($policy));
-        
-        // Signing Keys
-        $dateKey = hash_hmac('sha256', $shortDate, 'AWS4' . $secretKey, true);
-        $dateRegionKey = hash_hmac('sha256', $region, $dateKey, true);
-        $dateRegionServiceKey = hash_hmac('sha256', $service, $dateRegionKey, true);
-        $signingKey = hash_hmac('sha256', $requestType, $dateRegionServiceKey, true);
-        
-        // Signature
-        $signature = hash_hmac('sha256', $base64Policy, $signingKey);
-        
-        $result = [
-			"key" => $info->hash,
-			"acl"  => 'private',
-			'Content-MD5' => $contentMD5,
-			"success_action_status"  => $successStatus,
-			"policy"  => $base64Policy,
-			"x-amz-algorithm"  => $algorithm,
-			"x-amz-credential"  => $credentials,
-			"x-amz-date"  => $date,
-			"x-amz-signature" => $signature
-        ];
-		
-		if ($securityToken) {
-			// Necessary for IAM/STS
-			$result['x-amz-security-token'] = $securityToken;
-		}
-		return $result;
 	}
 	
 	
