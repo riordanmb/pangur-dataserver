@@ -1,7 +1,7 @@
 # What Pangur changed
 
 This repository starts from Zotero's commit `9a9d1f1` (9 October 2026). Everything after
-that commit was added for Pangur, between August and November 2026.
+that commit was added for Pangur, between August 2026 and January 2027.
 
 ## Changes to the dataserver
 
@@ -26,6 +26,14 @@ that commit was added for Pangur, between August and November 2026.
   `FULLTEXT_INDEXING_TABLE` turns off the index state kept there.
 - **An S3 endpoint over plain HTTP** (`include/header.inc.php`, `model/Storage.inc.php`),
   for a store on a private network.
+- **Full text is deleted from every store** (`model/FullText.inc.php`,
+  `model/StorageBackends.inc.php`). A library that changed store left the full text it had
+  written before on the old one when an item or the library was deleted.
+- **The size of an upload is checked however it is registered**
+  (`controllers/ItemsController.php`). The older `update=` form skipped the check that a
+  presigned PUT needs.
+- **A citation style is a short name or an address on zotero.org** (`model/Cite.inc.php`).
+  Any other address was passed to the citation server, which would fetch it.
 - The `zotero-schema` submodule is at a newer commit.
 
 Four of these began as patches by foxsen in

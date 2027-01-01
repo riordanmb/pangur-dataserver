@@ -1173,16 +1173,7 @@ class ItemsController extends ApiController {
 						error_log("Remote file {$info->hash}/{$info->filename} not found");
 						$this->e400("Remote file not found");
 					}
-					if ($remoteInfo->size != $info->size) {
-						error_log("Uploaded file size does not match "
-							. "({$remoteInfo->size} != {$info->size}) "
-							. "for file {$info->hash}/{$info->filename}");
-						// A POST policy pins the length; a presigned PUT does not,
-						// so this is the only check on that path
-						if (Zotero_StorageBackends::get($info->backend)->upload == 'put') {
-							$this->e400("Uploaded file size does not match");
-						}
-					}
+					$this->checkUploadedSize($info, $remoteInfo);
 				}
 				
 				// Set an automatic shared lock in getLocalFileInfo() to prevent
@@ -1237,6 +1228,7 @@ class ItemsController extends ApiController {
 				if (!isset($info->size)) {
 					throw new Exception("Size information not available");
 				}
+				$this->checkUploadedSize($info, $remoteInfo);
 				
 				$info->mtime = $_POST['mtime'];
 				
@@ -1267,5 +1259,22 @@ class ItemsController extends ApiController {
 			throw new Exception("Invalid request", Z_ERROR_INVALID_INPUT);
 		}
 		exit;
+	}
+	
+	
+	/**
+	 * Both ways of registering an upload call this. A POST policy pins the
+	 * length; a presigned PUT does not, so this is the only check on that path
+	 */
+	private function checkUploadedSize($info, $remoteInfo) {
+		if ($remoteInfo->size == $info->size) {
+			return;
+		}
+		error_log("Uploaded file size does not match "
+			. "({$remoteInfo->size} != {$info->size}) "
+			. "for file {$info->hash}/{$info->filename}");
+		if (Zotero_StorageBackends::get($info->backend)->upload == 'put') {
+			$this->e400("Uploaded file size does not match");
+		}
 	}
 }

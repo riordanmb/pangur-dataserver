@@ -372,9 +372,12 @@ class Zotero_FullText {
 			Zotero_Shards::getByLibraryID($libraryID)
 		);
 		
-		// Delete from S3
+		// Delete from every backend: full text written before the library changed
+		// backend is still on the old one, and nothing records which
 		$start = microtime(true);
-		Zotero_StorageBackends::forLibrary($libraryID)->delete('fulltext', $libraryID . '/' . $key);
+		foreach (Zotero_StorageBackends::withBucket('fulltext') as $backend) {
+			$backend->delete('fulltext', $libraryID . '/' . $key);
+		}
 		StatsD::timing("s3.fulltext.delete", (microtime(true) - $start) * 1000);
 		
 		Zotero_DB::commit();
@@ -389,7 +392,9 @@ class Zotero_FullText {
 		// Delete from S3
 		$start = microtime(true);
 		// Potentially slow, because internally it lists objects and then deletes by batches of 1000
-		Zotero_StorageBackends::forLibrary($libraryID)->deleteByPrefix('fulltext', $libraryID . '/');
+		foreach (Zotero_StorageBackends::withBucket('fulltext') as $backend) {
+			$backend->deleteByPrefix('fulltext', $libraryID . '/');
+		}
 		StatsD::timing("s3.fulltext.bulk_delete", (microtime(true) - $start) * 1000);
 		
 		Zotero_DB::commit();

@@ -351,7 +351,10 @@ class Zotero_Cite {
 		foreach ($queryParams as $param => $value) {
 			switch ($param) {
 			case 'style':
-				if (!is_string($value) || !preg_match('/^(https?|[a-zA-Z0-9\-]+$)/', $value)) {
+				// A short name, or a style's address on zotero.org. The citation server
+				// fetches the style it is given, so no other address may pass
+				if (!is_string($value)
+						|| !preg_match('~^(https?://(www\.)?zotero\.org/styles/)?[a-zA-Z0-9_\-]+$~D', $value)) {
 					throw new Exception("Invalid style", Z_ERROR_CITESERVER_INVALID_STYLE);
 				}
 				$url .= "&" . $param . "=" . urlencode($value);

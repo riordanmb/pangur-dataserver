@@ -137,6 +137,22 @@ class Zotero_StorageBackends {
 	
 	
 	/**
+	 * Every configured backend that has a bucket for $role
+	 *
+	 * @return Zotero_StorageBackend_S3[]
+	 */
+	public static function withBucket($role) {
+		$backends = [];
+		foreach (self::configs() as $name => $config) {
+			if (!empty($config['buckets'][$role])) {
+				$backends[] = self::get($name);
+			}
+		}
+		return $backends;
+	}
+	
+	
+	/**
 	 * The backend a library writes new files to
 	 */
 	public static function forLibrary($libraryID) {
