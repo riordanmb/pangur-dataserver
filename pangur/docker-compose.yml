@@ -1,0 +1,44 @@
+# The dataserver, the citation server and what they need. An S3-compatible
+# store is not included. Run from this folder, with pangur-citeproc-js-server
+# cloned beside this repository.
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?set in .env}
+    volumes:
+      - mysql:/var/lib/mysql
+      - ./mysql.cnf:/etc/mysql/conf.d/zotero.cnf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+
+  memcached:
+    image: memcached:1.6
+
+  citeproc:
+    build: ../../pangur-citeproc-js-server
+    environment:
+      NODE_ENV: pangur
+
+  app:
+    build:
+      context: ..
+      dockerfile: pangur/Dockerfile
+    env_file: .env
+    environment:
+      MYSQL_HOST: mysql
+    ports:
+      - "127.0.0.1:${PORT:-8080}:80"
+    depends_on:
+      mysql: { condition: service_healthy }
+      redis: { condition: service_started }
+      memcached: { condition: service_started }
+
+volumes:
+  mysql:

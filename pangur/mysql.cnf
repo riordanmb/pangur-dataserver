@@ -1,0 +1,4 @@
+[mysqld]
+# The dataserver's tables use zero dates
+sql_mode = ''
+max_connections = 1000
